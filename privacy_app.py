@@ -4,13 +4,11 @@ import json
 import time
 import cv2
 import bcrypt
-import face_recognition
-import mediapipe as mp
 import numpy as np
-from pynput import keyboard
-from PIL import Image, ImageDraw
+import mediapipe as mp
+import face_recognition
 
-# PyQt6 Imports
+# GUI stuff
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, 
     QLabel, QLineEdit, QPushButton, QSystemTrayIcon, QMenu, 
@@ -18,11 +16,14 @@ from PyQt6.QtWidgets import (
     QGridLayout
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QPoint, QPropertyAnimation, QEasingCurve
-from PyQt6.QtGui import QIcon, QColor, QAction, QPainter, QRadialGradient, QBrush, QPen
+from PyQt6.QtGui import QIcon, QColor, QAction, QPainter, QRadialGradient, QBrush
 
-# --- Global Settings ---
+from pynput import keyboard
+from PIL import Image, ImageDraw
 
-# Handle paths for both development and PyInstaller builds
+# --- Config & Constants ---
+
+# handling the path weirdness with pyinstaller
 if getattr(sys, 'frozen', False):
     BASE_DIR = os.path.dirname(sys.executable)
 else:
@@ -32,34 +33,34 @@ DATA_FILE = os.path.join(BASE_DIR, "user_profiles.json")
 ICON_FILE = os.path.join(BASE_DIR, "shield_icon.png")
 APP_TITLE = "Privacy Shutter Enterprise"
 
-# --- Helpers ---
+# --- Utils ---
 
 class AssetHelper:
-    """
-    Generates a default icon if one is missing, so the app doesn't look broken on first run.
-    """
+    # Just makes a default icon so the app doesn't crash or look ugly if the file is missing
     @staticmethod
-    def ensure_icon_exists():
+    def check_icon():
         if not os.path.exists(ICON_FILE):
             try:
+                # generate a simple placeholder
                 size = 256
                 img = Image.new('RGBA', (size, size), (0, 0, 0, 0))
                 draw = ImageDraw.Draw(img)
-                # Draw a simple blue shield and lock
+                
+                # blue shield shape
                 draw.polygon([(128, 20), (230, 60), (230, 160), (128, 240), (26, 160), (26, 60)], fill="#007AFF")
+                # lock body
                 draw.rectangle([90, 90, 166, 166], fill="white")
+                # lock shackle
                 draw.arc([90, 60, 166, 120], 180, 0, fill="white", width=10)
+                
                 img.save(ICON_FILE)
             except Exception as e:
-                print(f"Warning: Could not generate icon. {e}")
+                print(f"Icon gen failed: {e}") # shouldn't happen but whatever
 
-# --- Core Logic ---
+# --- Backend Logic ---
 
 class FaceMonitorThread(QThread):
-    """
-    Runs face detection in the background. 
-    Crucial fix: Releases the camera when not active so other parts of the app can use it.
-    """
+    # Signals to talk to the main GUI thread
     trigger_overlay = pyqtSignal(bool) 
     update_ui_state = pyqtSignal(bool)
 
@@ -69,41 +70,42 @@ class FaceMonitorThread(QThread):
         self.is_monitoring = False
         self.is_running = True
         
-        # MediaPipe is faster than face_recognition for simple detection
+        # using mediapipe for detection because it's way lighter on CPU than face_rec
         self.detector = mp.solutions.face_detection.FaceDetection(min_detection_confidence=0.5)
         self.cap = None
 
-    def toggle_state(self):
+    def toggle(self):
         self.is_monitoring = not self.is_monitoring
         self.update_ui_state.emit(self.is_monitoring)
 
     def run(self):
         while self.is_running:
-            # If monitoring is off or nobody is logged in, we don't need the camera.
-            # We MUST release it so the Registration screen can access it.
+            # logic: if we aren't monitoring, release the camera so other apps (or our own registration) can use it
             if not self.is_monitoring or not self.auth.current_user:
                 self.trigger_overlay.emit(False)
                 
-                if self.cap is not None:
+                if self.cap:
                     self.cap.release()
                     self.cap = None
                 
-                time.sleep(0.5) # Sleep to save CPU
+                time.sleep(0.5) # chill for a bit
                 continue
 
-            # If we are monitoring but camera is closed, open it now
+            # start cam if needed
             if self.cap is None:
                 self.cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+                # set res to keep it fast
                 self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
                 self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
-            # Standard frame processing
-            time.sleep(0.05) # Limit FPS slightly
+            time.sleep(0.05) # ~20fps cap roughly
+            
             ret, frame = self.cap.read()
             if not ret: continue
 
-            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            results = self.detector.process(rgb_frame)
+            # mediapipe needs RGB
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            results = self.detector.process(rgb)
             
             user_verified = False
             
@@ -112,35 +114,37 @@ class FaceMonitorThread(QThread):
                 for detection in results.detections:
                     bbox = detection.location_data.relative_bounding_box
                     
-                    # Ignore background noise/tiny faces
+                    # filter out super small faces/noise
                     if bbox.width * w > 30:
                         try:
-                            # Convert relative coords to absolute
+                            # mapping relative coords to pixels
                             top = int(bbox.ymin * h)
                             left = int(bbox.xmin * w)
                             height = int(bbox.height * h)
                             width = int(bbox.width * w)
                             
-                            # Clamp to frame
+                            # sanity check bounds
                             top, left = max(0, top), max(0, left)
                             
-                            # Check against the logged-in user's face data
-                            known_enc = self.auth.get_current_face_encoding()
+                            # now we actually verify the face identity
+                            known_enc = self.auth.get_face_data()
                             if known_enc is not None:
+                                # get encoding for the detected face area
                                 unknown_enc = face_recognition.face_encodings(
-                                    rgb_frame, 
+                                    rgb, 
                                     [(top, left+width, top+height, left)]
                                 )[0]
                                 
+                                # check match
                                 matches = face_recognition.compare_faces([known_enc], unknown_enc, tolerance=0.5)
                                 if True in matches:
                                     user_verified = True
-                                    break
+                                    break # found them, good enough
                         except:
-                            # Face detection hiccups happen, just ignore the frame
+                            # sometimes face_recognition fails on partial faces, just skip frame
                             pass
             
-            # If we didn't find the user, tell GUI to blackout screen
+            # if we didn't find the user, blackout screen
             self.trigger_overlay.emit(not user_verified)
 
     def stop(self):
@@ -150,55 +154,58 @@ class FaceMonitorThread(QThread):
         self.wait()
 
 class UserManager:
-    """Handles saving/loading users and password hashing."""
     def __init__(self):
-        self.users = self._load_from_disk()
+        self.users = self.load_users()
         self.current_user = None
 
-    def _load_from_disk(self):
+    def load_users(self):
         if not os.path.exists(DATA_FILE): return {}
         try:
             with open(DATA_FILE, 'r') as f: return json.load(f)
         except: return {}
 
-    def _save_to_disk(self):
+    def save_users(self):
         with open(DATA_FILE, 'w') as f: json.dump(self.users, f)
 
     def register(self, username, password, face_encoding):
-        if username in self.users: return False, "Username taken."
+        if username in self.users: 
+            return False, "Username taken."
         
-        # Securely hash the password
+        # hash it, security first
         hashed = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt())
         
         self.users[username] = {
             "password": hashed.decode('utf-8'),
-            "face_data": face_encoding.tolist() # Numpy arrays aren't JSON serializable
+            "face_data": face_encoding.tolist() # need list for json
         }
-        self._save_to_disk()
+        self.save_users()
         return True, "Success"
 
     def login(self, username, password):
-        if username not in self.users: return False, "User not found."
+        if username not in self.users: 
+            return False, "User not found."
         
-        stored_hash = self.users[username]["password"].encode('utf-8')
-        if bcrypt.checkpw(password.encode('utf-8'), stored_hash):
+        stored = self.users[username]["password"].encode('utf-8')
+        if bcrypt.checkpw(password.encode('utf-8'), stored):
             self.current_user = username
             return True, "Success"
         return False, "Invalid password"
 
-    def get_current_face_encoding(self):
+    def get_face_data(self):
         if self.current_user:
             return np.array(self.users[self.current_user]["face_data"])
         return None
 
-# --- UI Components ---
+# --- Custom UI Widgets ---
 
 class ModernInput(QLineEdit):
     def __init__(self, placeholder, is_password=False):
         super().__init__()
         self.setPlaceholderText(placeholder)
-        if is_password: self.setEchoMode(QLineEdit.EchoMode.Password)
+        if is_password: 
+            self.setEchoMode(QLineEdit.EchoMode.Password)
         self.setFixedHeight(55)
+        # minimal dark theme styling
         self.setStyleSheet("""
             QLineEdit {
                 background-color: #1a1a1a; border: 1px solid #333;
@@ -213,6 +220,7 @@ class ModernButton(QPushButton):
         super().__init__(text)
         self.setFixedHeight(55)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        
         if variant == "primary":
             self.setStyleSheet("""
                 QPushButton {
@@ -234,44 +242,46 @@ class FloatingCard(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setStyleSheet("QFrame { background-color: #111; border: 1px solid #222; border-radius: 16px; }")
+        
+        # add a nice drop shadow
         shadow = QGraphicsDropShadowEffect()
         shadow.setBlurRadius(50)
         shadow.setColor(QColor(0,0,0,150))
         shadow.setOffset(0,10)
         self.setGraphicsEffect(shadow)
 
-# --- Main App ---
+# --- Main Window ---
 
 class PrivacyApp(QMainWindow):
     def __init__(self):
         super().__init__()
-        AssetHelper.ensure_icon_exists()
+        AssetHelper.check_icon()
         
-        self.auth_manager = UserManager()
-        self.monitor_thread = FaceMonitorThread(self.auth_manager)
+        self.auth = UserManager()
+        self.thread = FaceMonitorThread(self.auth)
         
-        # Signals
-        self.monitor_thread.trigger_overlay.connect(self.handle_overlay)
-        self.monitor_thread.update_ui_state.connect(self.sync_button_state)
+        # wire up signals
+        self.thread.trigger_overlay.connect(self.toggle_overlay)
+        self.thread.update_ui_state.connect(self.update_btn_ui)
         
-        self.monitor_thread.start()
+        self.thread.start()
         
-        # The Black Screen Overlay
+        # The blackout screen
         self.overlay = QWidget()
         self.overlay.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
         self.overlay.setStyleSheet("background-color: black;")
         self.overlay.setGeometry(QApplication.primaryScreen().geometry())
         self.overlay.hide()
         
-        self.setup_ui()
+        self.setup_layout()
         self.setup_hotkeys()
 
-    def setup_ui(self):
+    def setup_layout(self):
         self.setWindowTitle(APP_TITLE)
         self.setWindowIcon(QIcon(ICON_FILE))
         self.showFullScreen()
         
-        # Background painting setup (simple dark gradient)
+        # Using a grid layout to center the main content card
         self.central_widget = QWidget()
         self.setCentralWidget(self.central_widget)
         self.layout = QGridLayout(self.central_widget)
@@ -280,24 +290,24 @@ class PrivacyApp(QMainWindow):
         self.stack.setStyleSheet("background: transparent;")
         
         self.layout.addWidget(self.stack, 1, 1)
-        # Centering spacers
+        # spacers to force center alignment
         self.layout.setRowStretch(0, 1); self.layout.setRowStretch(2, 1)
         self.layout.setColumnStretch(0, 1); self.layout.setColumnStretch(2, 1)
         
-        self.init_login_page()
-        self.init_dashboard_page()
-        self.init_bottom_bar()
-        self.init_tray()
+        self.create_login_ui()
+        self.create_dash_ui()
+        self.create_bottom_bar()
+        self.create_tray()
 
     def paintEvent(self, event):
-        # Draw the cool background
-        painter = QPainter(self)
-        gradient = QRadialGradient(self.width()/2, self.height()/2, self.width()*0.8)
-        gradient.setColorAt(0, QColor(20, 20, 30))
-        gradient.setColorAt(1, QColor(5, 5, 5))
-        painter.fillRect(self.rect(), QBrush(gradient))
+        # subtle gradient background
+        p = QPainter(self)
+        grad = QRadialGradient(self.width()/2, self.height()/2, self.width()*0.8)
+        grad.setColorAt(0, QColor(20, 20, 30))
+        grad.setColorAt(1, QColor(5, 5, 5))
+        p.fillRect(self.rect(), QBrush(grad))
 
-    def init_login_page(self):
+    def create_login_ui(self):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -311,19 +321,19 @@ class PrivacyApp(QMainWindow):
         title.setStyleSheet("color: white; font-size: 26px; font-weight: 700;")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         
-        self.user_input = ModernInput("Username")
-        self.pass_input = ModernInput("Password", is_password=True)
+        self.user_field = ModernInput("Username")
+        self.pass_field = ModernInput("Password", is_password=True)
         
         btn_login = ModernButton("Sign In")
-        btn_login.clicked.connect(self.perform_login)
+        btn_login.clicked.connect(self.handle_login)
         
         btn_reg = ModernButton("Register New ID", "secondary")
-        btn_reg.clicked.connect(self.perform_registration)
+        btn_reg.clicked.connect(self.handle_reg)
         
         cl.addWidget(title)
         cl.addWidget(QLabel("Identity Verification", styleSheet="color: #666; font-size: 14px; margin-bottom: 20px;", alignment=Qt.AlignmentFlag.AlignCenter))
-        cl.addWidget(self.user_input)
-        cl.addWidget(self.pass_input)
+        cl.addWidget(self.user_field)
+        cl.addWidget(self.pass_field)
         cl.addSpacing(10)
         cl.addWidget(btn_login)
         cl.addWidget(btn_reg)
@@ -332,7 +342,7 @@ class PrivacyApp(QMainWindow):
         layout.addWidget(card)
         self.stack.addWidget(page)
 
-    def init_dashboard_page(self):
+    def create_dash_ui(self):
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -342,28 +352,29 @@ class PrivacyApp(QMainWindow):
         cl = QVBoxLayout(card)
         cl.setSpacing(25); cl.setContentsMargins(50,50,50,50)
         
-        self.lbl_welcome = QLabel("Command Center")
-        self.lbl_welcome.setStyleSheet("color: white; font-size: 24px; font-weight: 600;")
-        self.lbl_welcome.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.welcome_txt = QLabel("Command Center")
+        self.welcome_txt.setStyleSheet("color: white; font-size: 24px; font-weight: 600;")
+        self.welcome_txt.setAlignment(Qt.AlignmentFlag.AlignCenter)
         
-        self.lbl_status = QLabel("INACTIVE")
-        self.lbl_status.setStyleSheet("color: #666; font-size: 14px; font-weight: 600; letter-spacing: 2px;")
-        self.lbl_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status_txt = QLabel("INACTIVE")
+        self.status_txt.setStyleSheet("color: #666; font-size: 14px; font-weight: 600; letter-spacing: 2px;")
+        self.status_txt.setAlignment(Qt.AlignmentFlag.AlignCenter)
         
-        self.btn_toggle = QPushButton("ACTIVATE PROTECTION")
-        self.btn_toggle.setFixedSize(300, 70)
-        self.btn_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_toggle.setStyleSheet("QPushButton { background-color: #111; border: 2px solid #333; border-radius: 35px; color: white; font-weight: bold; font-size: 16px; } QPushButton:hover { border-color: #007AFF; color: #007AFF; }")
-        self.btn_toggle.clicked.connect(lambda: self.monitor_thread.toggle_state())
+        self.toggle_btn = QPushButton("ACTIVATE PROTECTION")
+        self.toggle_btn.setFixedSize(300, 70)
+        self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        # default dark style
+        self.toggle_btn.setStyleSheet("QPushButton { background-color: #111; border: 2px solid #333; border-radius: 35px; color: white; font-weight: bold; font-size: 16px; } QPushButton:hover { border-color: #007AFF; color: #007AFF; }")
+        self.toggle_btn.clicked.connect(lambda: self.thread.toggle())
         
         btn_logout = ModernButton("Sign Out", "secondary")
         btn_logout.setFixedWidth(150)
-        btn_logout.clicked.connect(self.perform_logout)
+        btn_logout.clicked.connect(self.handle_logout)
         
-        cl.addWidget(self.lbl_welcome)
-        cl.addWidget(self.lbl_status)
+        cl.addWidget(self.welcome_txt)
+        cl.addWidget(self.status_txt)
         cl.addStretch()
-        cl.addWidget(self.btn_toggle, alignment=Qt.AlignmentFlag.AlignCenter)
+        cl.addWidget(self.toggle_btn, alignment=Qt.AlignmentFlag.AlignCenter)
         cl.addWidget(QLabel("Global Shortcut: Ctrl + Alt + P", styleSheet="color: #666;", alignment=Qt.AlignmentFlag.AlignCenter))
         cl.addStretch()
         cl.addWidget(btn_logout, alignment=Qt.AlignmentFlag.AlignCenter)
@@ -371,7 +382,7 @@ class PrivacyApp(QMainWindow):
         layout.addWidget(card)
         self.stack.addWidget(page)
 
-    def init_bottom_bar(self):
+    def create_bottom_bar(self):
         bar = QFrame(self.central_widget)
         bar.setFixedSize(200, 60)
         bar.setStyleSheet("background-color: #111; border: 1px solid #333; border-radius: 30px;")
@@ -383,7 +394,7 @@ class PrivacyApp(QMainWindow):
         
         btn_exit = QPushButton("Exit")
         btn_exit.setStyleSheet("border: none; color: #ff3b30; font-weight: bold; background: transparent;")
-        btn_exit.clicked.connect(self.clean_exit)
+        btn_exit.clicked.connect(self.quit_app)
         
         layout.addWidget(btn_hide)
         layout.addWidget(QLabel("|", styleSheet="color:#333;"))
@@ -391,109 +402,126 @@ class PrivacyApp(QMainWindow):
         self.layout.addWidget(bar, 2, 1, alignment=Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignHCenter)
         self.layout.setContentsMargins(0,0,0,40)
 
-    # --- Actions ---
+    # --- Action Handlers ---
 
-    def perform_login(self):
-        u, p = self.user_input.text(), self.pass_input.text()
-        if self.auth_manager.login(u, p):
-            self.lbl_welcome.setText(f"Welcome, {u}")
+    def handle_login(self):
+        u = self.user_field.text()
+        p = self.pass_field.text()
+        
+        if self.auth.login(u, p):
+            self.welcome_txt.setText(f"Welcome, {u}")
             self.stack.setCurrentIndex(1)
         else:
-            self.shake_anim(self.user_input)
+            self.shake_anim(self.user_field)
 
-    def perform_registration(self):
-        u, p = self.user_input.text(), self.pass_input.text()
+    def handle_reg(self):
+        u = self.user_field.text()
+        p = self.pass_field.text()
+        
         if not u or not p:
-            QMessageBox.warning(self, "Missing Info", "Please enter a username and password.")
+            QMessageBox.warning(self, "Missing Info", "Gotta enter a username and password first.")
             return
 
-        # Warning: This would fail in your old code because the background thread held the camera.
-        # Now it works because we release the camera in FaceMonitorThread.run()!
+        # Tell user what's happening
         QMessageBox.information(self, "Face Scan", "Look at the camera.\nScanning in 3 seconds...")
-        QApplication.processEvents()
+        QApplication.processEvents() # force UI update
         
+        # Init local cam for registration
+        # Note: monitor thread must release cam for this to work
         cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
         face_enc = None
         start = time.time()
         
+        # Try for 4 seconds to get a good read
         while time.time() - start < 4:
             ret, frame = cap.read()
             if not ret: break
+            
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            # using HOG here because it's more accurate for registration
             boxes = face_recognition.face_locations(rgb, model="hog")
+            
             if len(boxes) == 1:
                 try:
                     face_enc = face_recognition.face_encodings(rgb, boxes)[0]
                     break
                 except: pass
+        
         cap.release()
         
         if face_enc is not None:
-            success, msg = self.auth_manager.register(u, p, face_enc)
+            success, msg = self.auth.register(u, p, face_enc)
             if success:
-                # Auto-login for better UX
-                self.auth_manager.current_user = u
-                self.lbl_welcome.setText(f"Welcome, {u}")
+                # log them in immediately
+                self.auth.current_user = u
+                self.welcome_txt.setText(f"Welcome, {u}")
                 self.stack.setCurrentIndex(1)
                 QMessageBox.information(self, "Success", "Profile created. You are now logged in.")
             else:
                 QMessageBox.warning(self, "Error", msg)
         else:
-            QMessageBox.warning(self, "Scan Failed", "Could not verify face. Please try again.")
+            QMessageBox.warning(self, "Scan Failed", "Couldn't verify face. Check lighting and try again.")
 
-    def perform_logout(self):
-        self.auth_manager.current_user = None
-        # Stop monitoring immediately
-        if self.monitor_thread.is_monitoring:
-            self.monitor_thread.toggle_state()
+    def handle_logout(self):
+        self.auth.current_user = None
+        
+        # Kill monitoring if active
+        if self.thread.is_monitoring:
+            self.thread.toggle()
         
         self.stack.setCurrentIndex(0)
-        self.user_input.clear(); self.pass_input.clear()
+        self.user_field.clear()
+        self.pass_field.clear()
 
-    def handle_overlay(self, show):
+    def toggle_overlay(self, show):
         if show: self.overlay.showFullScreen()
         else: self.overlay.hide()
 
-    def sync_button_state(self, is_active):
+    def update_btn_ui(self, is_active):
         if is_active:
-            self.btn_toggle.setText("DEACTIVATE")
-            self.btn_toggle.setStyleSheet("QPushButton { background-color: #ff3b30; border: none; border-radius: 35px; color: white; font-weight: bold; font-size: 16px; } QPushButton:hover { background-color: #d63028; }")
-            self.lbl_status.setText("MONITORING ACTIVE")
-            self.lbl_status.setStyleSheet("color: #00ff00; font-size: 14px; font-weight: 600; letter-spacing: 2px;")
+            self.toggle_btn.setText("DEACTIVATE")
+            self.toggle_btn.setStyleSheet("QPushButton { background-color: #ff3b30; border: none; border-radius: 35px; color: white; font-weight: bold; font-size: 16px; } QPushButton:hover { background-color: #d63028; }")
+            self.status_txt.setText("MONITORING ACTIVE")
+            self.status_txt.setStyleSheet("color: #00ff00; font-size: 14px; font-weight: 600; letter-spacing: 2px;")
         else:
-            self.btn_toggle.setText("ACTIVATE PROTECTION")
-            self.btn_toggle.setStyleSheet("QPushButton { background-color: #111; border: 2px solid #333; border-radius: 35px; color: white; font-weight: bold; font-size: 16px; } QPushButton:hover { border-color: #007AFF; color: #007AFF; }")
-            self.lbl_status.setText("INACTIVE")
-            self.lbl_status.setStyleSheet("color: #666; font-size: 14px; font-weight: 600; letter-spacing: 2px;")
+            self.toggle_btn.setText("ACTIVATE PROTECTION")
+            self.toggle_btn.setStyleSheet("QPushButton { background-color: #111; border: 2px solid #333; border-radius: 35px; color: white; font-weight: bold; font-size: 16px; } QPushButton:hover { border-color: #007AFF; color: #007AFF; }")
+            self.status_txt.setText("INACTIVE")
+            self.status_txt.setStyleSheet("color: #666; font-size: 14px; font-weight: 600; letter-spacing: 2px;")
 
     def setup_hotkeys(self):
-        self.hotkey = keyboard.GlobalHotKeys({'<ctrl>+<alt>+p': self.monitor_thread.toggle_state})
+        # Global hotkey listener
+        self.hotkey = keyboard.GlobalHotKeys({'<ctrl>+<alt>+p': self.thread.toggle})
         self.hotkey.start()
 
-    def init_tray(self):
+    def create_tray(self):
         self.tray = QSystemTrayIcon(self)
         self.tray.setIcon(QIcon(ICON_FILE))
+        
         menu = QMenu()
         menu.addAction("Show Interface", self.showFullScreen)
-        menu.addAction("Exit", self.clean_exit)
+        menu.addAction("Exit", self.quit_app)
+        
         self.tray.setContextMenu(menu)
         self.tray.show()
 
-    def clean_exit(self):
-        self.monitor_thread.stop()
+    def quit_app(self):
+        self.thread.stop()
         self.hotkey.stop()
         QApplication.quit()
 
     def shake_anim(self, target):
         anim = QPropertyAnimation(target, b"pos")
-        anim.setDuration(300); anim.setLoopCount(2)
+        anim.setDuration(300)
+        anim.setLoopCount(2)
         anim.setEasingCurve(QEasingCurve.Type.InOutBounce)
+        
         start = target.pos()
         anim.setKeyValueAt(0, start)
         anim.setKeyValueAt(0.2, start + QPoint(-5,0))
         anim.setKeyValueAt(0.4, start + QPoint(5,0))
         anim.setKeyValueAt(1, start)
-        anim.start()
+        anim.start()            
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
